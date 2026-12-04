@@ -1,0 +1,54 @@
+name: snap
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+    - cron: "7 0 1 * *"
+  workflow_dispatch:
+concurrency:
+  group: snap
+  cancel-in-progress: false
+permissions:
+  contents: write
+jobs:
+  snap:
+    if: github.event.schedule != '7 0 1 * *'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: fetch
+        env:
+          URL: ${{ secrets.SNAP_URL }}
+          SECRET: ${{ secrets.SNAP_SECRET }}
+        run: |
+          code=0
+          for i in 1 2 3; do
+            code=$(curl -s -o snap.json -w "%{http_code}" --max-time 90 -H "Authorization: Bearer $SECRET" "$URL" || echo 000)
+            [ "$code" = 200 ] && break
+            echo "try $i: $code"; sleep 20
+          done
+          [ "$code" = 200 ] || { head -c 300 snap.json; exit 1; }
+          python3 -c "import json;d=json.load(open('snap.json'));print(d['slot'],len(d['reels']),d['fb_followers'])"
+      - name: store
+        env:
+          KEY: ${{ secrets.DATA_DEPLOY_KEY }}
+          REPO: ${{ secrets.DATA_REPO }}
+        run: |
+          mkdir -p ~/.ssh && printf '%s\n' "$KEY" > ~/.ssh/id && chmod 600 ~/.ssh/id
+          export GIT_SSH_COMMAND="ssh -i ~/.ssh/id -o StrictHostKeyChecking=accept-new"
+          git clone -q --depth 1 "git@github.com:$REPO.git" d && cd d
+          slot=$(python3 -c "import json;print(json.load(open('../snap.json'))['slot'])")
+          f="data/${slot:0:7}/${slot:0:10}.jsonl"; mkdir -p "$(dirname "$f")"
+          if [ -f "$f" ] && grep -q "\"slot\":\"$slot\"" "$f"; then echo "slot $slot exists"; exit 0; fi
+          python3 -c "import json;print(json.dumps(json.load(open('../snap.json')),ensure_ascii=False,separators=(',',':')))" >> "$f"
+          git config user.name snap-bot && git config user.email snap-bot@users.noreply.github.com
+          git add "$f" && git commit -qm "snap $slot"
+          for i in 1 2 3; do git push -q && break; git pull -q --rebase; done
+  keepalive:
+    if: github.event.schedule == '7 0 1 * *'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          date -u > .keepalive
+          git config user.name snap-bot && git config user.email snap-bot@users.noreply.github.com
+          git add .keepalive && git commit -m keepalive && git push
